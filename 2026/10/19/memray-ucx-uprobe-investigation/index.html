@@ -1,0 +1,1494 @@
+<!doctype html>
+
+
+
+  
+
+
+<html class="theme-next muse use-motion" lang="zh-Hans">
+<head>
+  <meta charset="UTF-8"/>
+<meta http-equiv="X-UA-Compatible" content="IE=edge" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1"/>
+
+
+
+
+
+<meta http-equiv="Cache-Control" content="no-transform" />
+<meta http-equiv="Cache-Control" content="no-siteapp" />
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+  
+  <link href="/lib/fancybox/source/jquery.fancybox.css?v=2.1.5" rel="stylesheet" type="text/css" />
+
+
+
+
+  
+  
+  
+  
+
+  
+    
+    
+  
+
+  
+
+  
+
+  
+
+  
+
+  
+    
+    
+    <link href="//fonts.googleapis.com/css?family=Lato:300,300italic,400,400italic,700,700italic&subset=latin,latin-ext" rel="stylesheet" type="text/css">
+  
+
+
+
+
+
+
+<link href="/lib/font-awesome/css/font-awesome.min.css?v=4.6.2" rel="stylesheet" type="text/css" />
+
+<link href="/css/main.css?v=5.1.1" rel="stylesheet" type="text/css" />
+
+
+  <meta name="keywords" content="Linux,内存管理,AIGen,profiling,RDMA," />
+
+
+
+
+
+  <link rel="alternate" href="/atom.xml" title="Calvin's Marbles" type="application/atom+xml" />
+
+
+
+
+  <link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=5.1.1" />
+
+
+
+
+
+
+<meta name="description" content="排查一个 Python 推理环境的内存增长时，memray attach 在创建辅助线程时触发了 SIGSEGV。故障点不在 Python 代码里，而在 libc 的 mmap 入口。 这个入口已经损坏：它既不是 libc 的原始指令，也不是 UCX 安装的完整跳转，而是两者拼成的一条错误指令。 本文只追一个问题：这条混合指令是怎么留下来的？ 调查的关键，是区分 uprobe 要恢复的“文件原始内">
+<meta name="keywords" content="Linux,内存管理,AIGen,profiling,RDMA">
+<meta property="og:type" content="article">
+<meta property="og:title" content="uprobe 撤销与 UCX 内联 hook 的冲突">
+<meta property="og:url" content="http://www.calvinneo.com/2026/10/19/memray-ucx-uprobe-investigation/index.html">
+<meta property="og:site_name" content="Calvin&#39;s Marbles">
+<meta property="og:description" content="排查一个 Python 推理环境的内存增长时，memray attach 在创建辅助线程时触发了 SIGSEGV。故障点不在 Python 代码里，而在 libc 的 mmap 入口。 这个入口已经损坏：它既不是 libc 的原始指令，也不是 UCX 安装的完整跳转，而是两者拼成的一条错误指令。 本文只追一个问题：这条混合指令是怎么留下来的？ 调查的关键，是区分 uprobe 要恢复的“文件原始内">
+<meta property="og:locale" content="zh-Hans">
+<meta property="og:updated_time" content="2026-11-22T03:26:06.038Z">
+<meta name="twitter:card" content="summary">
+<meta name="twitter:title" content="uprobe 撤销与 UCX 内联 hook 的冲突">
+<meta name="twitter:description" content="排查一个 Python 推理环境的内存增长时，memray attach 在创建辅助线程时触发了 SIGSEGV。故障点不在 Python 代码里，而在 libc 的 mmap 入口。 这个入口已经损坏：它既不是 libc 的原始指令，也不是 UCX 安装的完整跳转，而是两者拼成的一条错误指令。 本文只追一个问题：这条混合指令是怎么留下来的？ 调查的关键，是区分 uprobe 要恢复的“文件原始内">
+
+
+
+<script type="text/javascript" id="hexo.configurations">
+  var NexT = window.NexT || {};
+  var CONFIG = {
+    root: '/',
+    scheme: 'Muse',
+    sidebar: {"position":"left","display":"post","offset":12,"offset_float":0,"b2t":false,"scrollpercent":false},
+    fancybox: true,
+    motion: true,
+    duoshuo: {
+      userId: '0',
+      author: '博主'
+    },
+    algolia: {
+      applicationID: '',
+      apiKey: '',
+      indexName: '',
+      hits: {"per_page":10},
+      labels: {"input_placeholder":"Search for Posts","hits_empty":"We didn't find any results for the search: ${query}","hits_stats":"${hits} results found in ${time} ms"}
+    }
+  };
+</script>
+
+
+
+  <link rel="canonical" href="http://www.calvinneo.com/2026/10/19/memray-ucx-uprobe-investigation/"/>
+
+
+
+
+
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-5487541356791902"
+     crossorigin="anonymous"></script>
+  <title>uprobe 撤销与 UCX 内联 hook 的冲突 | Calvin's Marbles</title>
+</head>
+
+<body itemscope itemtype="http://schema.org/WebPage" lang="zh-Hans">
+
+  
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
+  
+    
+  
+
+  <div class="container sidebar-position-left page-post-detail ">
+    <div class="headband"></div>
+
+    <header id="header" class="header" itemscope itemtype="http://schema.org/WPHeader">
+      <div class="header-inner"><div class="site-brand-wrapper">
+  <div class="site-meta ">
+    
+
+    <div class="custom-logo-site-title">
+      <a href="/"  class="brand" rel="start">
+        <span class="logo-line-before"><i></i></span>
+        <span class="site-title">Calvin's Marbles</span>
+        <span class="logo-line-after"><i></i></span>
+      </a>
+    </div>
+      
+        <p class="site-subtitle"></p>
+      
+  </div>
+
+  <div class="site-nav-toggle">
+    <button>
+      <span class="btn-bar"></span>
+      <span class="btn-bar"></span>
+      <span class="btn-bar"></span>
+    </button>
+  </div>
+</div>
+
+<nav class="site-nav">
+  
+
+  
+    <ul id="menu" class="menu">
+      
+        
+        <li class="menu-item menu-item-home">
+          <a href="/" rel="section">
+            
+              <i class="menu-item-icon fa fa-fw fa-home"></i> <br />
+            
+            首页
+          </a>
+        </li>
+      
+        
+        <li class="menu-item menu-item-about">
+          <a href="/about" rel="section">
+            
+              <i class="menu-item-icon fa fa-fw fa-user"></i> <br />
+            
+            关于
+          </a>
+        </li>
+      
+        
+        <li class="menu-item menu-item-archives">
+          <a href="/archives" rel="section">
+            
+              <i class="menu-item-icon fa fa-fw fa-archive"></i> <br />
+            
+            归档
+          </a>
+        </li>
+      
+        
+        <li class="menu-item menu-item-tags">
+          <a href="/tags" rel="section">
+            
+              <i class="menu-item-icon fa fa-fw fa-tags"></i> <br />
+            
+            标签
+          </a>
+        </li>
+      
+
+      
+        <li class="menu-item menu-item-search">
+          
+            <a href="javascript:;" class="popup-trigger">
+          
+            
+              <i class="menu-item-icon fa fa-search fa-fw"></i> <br />
+            
+            搜索
+          </a>
+        </li>
+      
+    </ul>
+  
+
+  
+    <div class="site-search">
+      
+  <div class="popup search-popup local-search-popup">
+  <div class="local-search-header clearfix">
+    <span class="search-icon">
+      <i class="fa fa-search"></i>
+    </span>
+    <span class="popup-btn-close">
+      <i class="fa fa-times-circle"></i>
+    </span>
+    <div class="local-search-input-wrapper">
+      <input autocapitalize="off" autocomplete="off" autocorrect="off"
+             placeholder="搜索..." spellcheck="false"
+             type="text" id="local-search-input">
+    </div>
+  </div>
+  <div id="local-search-result"></div>
+</div>
+
+
+
+    </div>
+  
+</nav>
+
+
+
+ </div>
+    </header>
+
+    <main id="main" class="main">
+      <div class="main-inner">
+        <div class="content-wrap">
+          <div id="content" class="content">
+            
+
+  <div id="posts" class="posts-expand">
+    
+
+  
+
+  
+  
+  
+
+  <article class="post post-type-normal " itemscope itemtype="http://schema.org/Article">
+    <link itemprop="mainEntityOfPage" href="http://www.calvinneo.com/2026/10/19/memray-ucx-uprobe-investigation/">
+
+    <span hidden itemprop="author" itemscope itemtype="http://schema.org/Person">
+      <meta itemprop="name" content="Calvin Neo">
+      <meta itemprop="description" content="">
+      <meta itemprop="image" content="/favicon.jpg">
+    </span>
+
+    <span hidden itemprop="publisher" itemscope itemtype="http://schema.org/Organization">
+      <meta itemprop="name" content="Calvin's Marbles">
+    </span>
+
+    
+      <header class="post-header">
+
+        
+        
+          <h1 class="post-title" itemprop="name headline">
+            
+            
+              
+                uprobe 撤销与 UCX 内联 hook 的冲突
+              
+            
+          </h1>
+        
+
+        <div class="post-meta">
+          <span class="post-time">
+            
+              <span class="post-meta-item-icon">
+                <i class="fa fa-calendar-o"></i>
+              </span>
+              
+                <span class="post-meta-item-text">发表于</span>
+              
+              <time title="创建于" itemprop="dateCreated datePublished" datetime="2026-10-19T21:59:37+08:00">
+                2026-10-19
+              </time>
+            
+
+            
+
+            
+          </span>
+
+          
+
+          
+            
+          
+
+          
+          
+
+          
+            <span class="post-meta-divider">|</span>
+            <span class="page-pv"><i class="fa fa-file-o"></i>
+            <span class="busuanzi-value" id="busuanzi_value_page_pv" ></span>
+            </span>
+          
+
+          
+
+          
+
+        </div>
+      </header>
+    
+
+    <div class="post-body" itemprop="articleBody">
+
+      
+      
+
+      
+        <p>排查一个 Python 推理环境的内存增长时，<code>memray attach</code> 在创建辅助线程时触发了 <code>SIGSEGV</code>。故障点不在 Python 代码里，而在 libc 的 <code>mmap</code> 入口。</p>
+<p>这个入口已经损坏：它既不是 libc 的原始指令，也不是 UCX 安装的完整跳转，而是两者拼成的一条错误指令。</p>
+<p><strong>本文只追一个问题：这条混合指令是怎么留下来的？</strong> 调查的关键，是区分 uprobe 要恢复的“文件原始内容”，与 UCX 已经改写过的“进程当前内容”。</p>
+<a id="more"></a>
+
+<blockquote>
+<p><strong>结论先行</strong></p>
+<ul>
+<li><strong>UCX 改入口</strong>：为感知内存映射变化，把 <code>mmap</code> 入口改成五字节跳转。</li>
+<li><strong>memleak 装探针</strong>：内核用一字节的 <code>CC</code> 覆盖跳转首字节，撤销时却写回 libc 文件中的 <code>F3</code>。</li>
+<li><strong>Memray 触发故障</strong>：创建线程需要调用 <code>mmap</code>，于是执行了损坏的入口。</li>
+</ul>
+<p>独立实验已经复现 <code>E9 → CC → F3</code>，最终字节与故障现场一致。但原进程的写入瞬间没有被记录，历史归因仍有证据边界。</p>
+</blockquote>
+<h2 id="1-Memray-为什么会调用-mmap"><a href="#1-Memray-为什么会调用-mmap" class="headerlink" title="1. Memray 为什么会调用 mmap"></a>1. Memray 为什么会调用 mmap</h2><p>这次调查承接此前“使用 eBPF 监控内存分配”的排查。目标是容器中的 PID 1，进程名为 <code>pt_elastic</code>，启动命令以 <code>/usr/bin/python /usr/local/bin/torchrun --nproc_per_node 8</code> 开头。</p>
+<p>它是负责管理 worker 的 launcher，不是某个 worker。本文所有现场地址和字节都属于这个进程。版本与文件身份信息放在附录，先看故障路径。</p>
+<p>Memray 最初只报告：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">An unexpected error occurred. Run with --verbose to debug the failure.</span><br></pre></td></tr></table></figure>
+
+<p>补充 GDB 诊断后，相关调用栈如下：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">#0  0x00007fc3785a32f0 in mmap64 () from libc.so.6</span><br><span class="line">#1  0x00007fc37851b537 in pthread_create () from libc.so.6</span><br><span class="line">#2  memray_spawn_client (...) at inject.cpp:264</span><br><span class="line">#3  &lt;function called from gdb&gt;</span><br></pre></td></tr></table></figure>
+
+<p>这条 attach 路径借助 GDB，在目标进程中调用 <code>memray_spawn_client()</code>。GDB 把这类操作称为 <strong>inferior call</strong>。</p>
+<p><a href="https://github.com/bloomberg/memray/blob/v1.20.0/src/memray/_memray/inject.cpp#L256" target="_blank" rel="noopener">Memray 1.20.0 的实现</a>会先调用 <code>pthread_create()</code>。原因是 attach 时解释器可能正在修改 GC 链表等不可重入的状态，不能直接在当前执行点运行 Python 注入代码。辅助线程取得 GIL 后，再执行这些代码。</p>
+<p>这次创建线程需要为线程栈建立映射，因而进入 <code>mmap</code>。现场请求长度为：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">0x801000 = 8 × 1024 × 1024 + 4096 字节</span><br><span class="line">         = 8 MiB + 4 KiB</span><br></pre></td></tr></table></figure>
+
+<p>这个长度与 8 MiB 线程栈加一页保护空间的分配路径相符。对现场 libc 的离线反汇编也确认，调用方直接调用了这个 <code>mmap</code> 入口。</p>
+<p>因此，本次路径是 <code>memray_spawn_client → pthread_create → mmap</code>。触发异常的是正在执行注入调用的已有主线程 LWP 1；辅助线程还没有创建成功。</p>
+<h2 id="2-mmap-入口已经变成了混合指令"><a href="#2-mmap-入口已经变成了混合指令" class="headerlink" title="2. mmap 入口已经变成了混合指令"></a>2. mmap 入口已经变成了混合指令</h2><h3 id="内存中的入口与-libc-文件不同"><a href="#内存中的入口与-libc-文件不同" class="headerlink" title="内存中的入口与 libc 文件不同"></a>内存中的入口与 libc 文件不同</h3><p>现场停在 <code>mmap64</code> 的第一条指令：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">0x7fc3785a32f0 &lt;mmap64&gt;: repz mov -0x2(%rbx,%rdi,2),%eax</span><br></pre></td></tr></table></figure>
+
+<p>先确认这不是调试器显示造成的假象。GDB 会管理软件断点，部分读取接口可能展示断点替换前的内容，因此需要在 detach 后独立读取。</p>
+<p>在 GDB detach 之后，通过 <code>/proc/1/mem</code> 直接读取同一地址，并与目标进程根目录下的 libc 文件比较，得到：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">memory: f3 8b 44 7b fe f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">disk:   f3 0f 1e fa 41 f7 c1 ff 0f 00 00 75 33 55 48 89</span><br></pre></td></tr></table></figure>
+
+<p>读取 16 字节，是为了覆盖入口补丁及其后的指令。读取前还核对了 PID 启动时间、映射文件的 inode 和 Build ID，具体换算见附录。</p>
+<p>文件入口的 <code>F3 0F 1E FA</code> 是四字节的 <code>ENDBR64</code>，用于 CET 间接分支跟踪。这里不需要展开 CET，只需注意：<strong>进程入口的第 2～5 字节已经不同于文件，首字节却仍是文件中的 <code>F3</code>。</strong></p>
+<h3 id="错误指令解释了本次-SIGSEGV"><a href="#错误指令解释了本次-SIGSEGV" class="headerlink" title="错误指令解释了本次 SIGSEGV"></a>错误指令解释了本次 SIGSEGV</h3><p>现场寄存器与信号信息为：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">rbx     = 0xfffffffffffff000  # 按有符号数解释为 -4096</span><br><span class="line">rdi     = 0</span><br><span class="line">si_addr = 0xffffffffffffeffe  # 按有符号数解释为 -4098</span><br></pre></td></tr></table></figure>
+
+<p>按这条 <code>mov</code> 的寻址方式，读取地址是：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">rbx + rdi × 2 - 2 = -4096 + 0 × 2 - 2 = -4098</span><br></pre></td></tr></table></figure>
+
+<p>结果与 <code>si_addr</code> 完全一致。错误入口解码出的 <code>mov</code>，正是本次非法内存读取的来源。</p>
+<h3 id="后四字节指向-UCX"><a href="#后四字节指向-UCX" class="headerlink" title="后四字节指向 UCX"></a>后四字节指向 UCX</h3><p>内存中的前五字节是 <code>F3 8B 44 7B FE</code>。如果把首字节暂时按 <code>E9</code> 解释，后面的四字节恰好能构成一条 x86-64 相对跳转。</p>
+<p><code>E9 rel32</code> 占五字节：首字节是操作码，后四字节是小端编码的有符号位移。以指令结束地址为基准计算：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">候选指令：E9 8B 44 7B FE</span><br><span class="line">位移：    0xFE7B448B - 2^32 = -25,475,957</span><br><span class="line">目标：    0x7fc3785a32f0 + 5 - 25,475,957</span><br><span class="line">        = 0x7fc376d57780</span><br></pre></td></tr></table></figure>
+
+<p>候选目标位于已经加载的 <code>libucm.so.0.0.0</code> 中。根据现场映射换算到库内，位置是 <code>0xb780</code>，恰好对应：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">000000000000b780 &lt;ucm_override_mmap&gt;:</span><br><span class="line">    b780: f3 0f 1e fa    endbr64</span><br><span class="line">    b784: 41 57          push %r15</span><br><span class="line">    ...</span><br></pre></td></tr></table></figure>
+
+<p>这说明后四字节并非随机数据，而是恰好能跳到 UCX hook 入口的位移。计算完全基于现场字节和映射，不需要执行这条跳转。</p>
+<p>要解释这段残留，先回答一个问题：<strong>通信库 UCX 为什么要改写 libc 的内存函数？</strong></p>
+<h2 id="3-UCX-为什么需要-hook-内存函数"><a href="#3-UCX-为什么需要-hook-内存函数" class="headerlink" title="3. UCX 为什么需要 hook 内存函数"></a>3. UCX 为什么需要 hook 内存函数</h2><p>UCX 是高性能通信框架，<code>libucm</code> 是其中提供内存事件的组件。它 hook <code>mmap</code>、<code>munmap</code> 等函数，一个重要用途是维护<strong>内存注册缓存</strong>，而不是统计内存泄漏。</p>
+<h3 id="注册缓存避免反复注册"><a href="#注册缓存避免反复注册" class="headerlink" title="注册缓存避免反复注册"></a>注册缓存避免反复注册</h3><p>在常见的显式注册 RDMA 路径中，通信设备访问应用缓冲区之前，需要先注册这段内存。注册会建立供设备访问的内存区域，并取得后续操作使用的句柄与访问密钥。</p>
+<p>这不是简单地记下一对地址和长度。它通常涉及内存页固定、地址转换，以及驱动和设备资源管理。如果每次发送都注册、结束后又立即注销，注册开销就可能抵消通信本身的收益。</p>
+<p>因此，UCX 可以缓存已经完成的注册。后续通信使用同一有效区域时，直接复用已有结果，不必每次重新注册。<strong>缓存解决了性能问题，也引入了一个正确性要求：UCX 必须知道这些内存什么时候失效。</strong></p>
+<h3 id="地址相同，不代表还是原来的内存"><a href="#地址相同，不代表还是原来的内存" class="headerlink" title="地址相同，不代表还是原来的内存"></a>地址相同，不代表还是原来的内存</h3><p>考虑下面的生命周期：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br></pre></td><td class="code"><pre><span class="line">应用在地址 A 建立映射，并用它参与通信</span><br><span class="line">    → UCX 注册这段内存，缓存注册结果</span><br><span class="line">应用解除映射</span><br><span class="line">    → 旧缓存项需要失效</span><br><span class="line">应用又在地址 A 建立映射</span><br><span class="line">    → 虚拟地址相同，但可能已经对应另一组物理页</span><br></pre></td></tr></table></figure>
+
+<p>如果只按虚拟地址查缓存，新的缓冲区可能命中旧条目。但旧注册描述的是先前那段内存，不能仅凭地址相同就继续复用。否则可能出现错误通信或注册资源滞留。</p>
+<p>所以，注册缓存需要跟踪的是<strong>内存区域的生命周期</strong>，不只是数值上的地址范围。在 <a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucs/memory/rcache.c#L618" target="_blank" rel="noopener">UCX v1.18.0 的实现</a>中，这条连接很明确：</p>
+<ol>
+<li>注册缓存通过 <code>ucm_set_event_handler()</code> 订阅内存事件。</li>
+<li><code>ucs_rcache_unmapped_callback()</code> 收到 <code>UCM_EVENT_VM_UNMAPPED</code>，取得失效区间。</li>
+<li>根据锁和配置条件，立即处理相交缓存项，或将区间加入失效队列。</li>
+</ol>
+<h3 id="为什么要拦截-mmap，而不只盯着通信调用"><a href="#为什么要拦截-mmap，而不只盯着通信调用" class="headerlink" title="为什么要拦截 mmap，而不只盯着通信调用"></a>为什么要拦截 mmap，而不只盯着通信调用</h3><p>缓冲区不一定由 UCX 分配。应用、Python 扩展、第三方库，都可能建立或释放内存映射。UCX 能看到缓冲区被用于通信，却不一定能从自己的 API 调用中知道它何时被释放。</p>
+<p>只看 <code>malloc/free</code> 也不等价。一次 <code>free</code> 可能只是把内存还给分配器的内存池，底层映射并未解除；应用也可能绕过 <code>malloc</code>，直接使用 <code>mmap/munmap</code>。</p>
+<p>映射失效也不只发生在 <code>munmap</code>：带 <code>MAP_FIXED</code> 的 <code>mmap</code> 可以替换已有映射，<code>mremap</code> 则可能移动映射。只盯着一个释放函数，仍然会漏掉这类变化。</p>
+<p>因此，libucm 在映射相关操作上建立拦截，把这些操作转成进程内的内存事件，再通知注册缓存等订阅者。<strong>这里需要的是生命周期通知，不是让每次 <code>mmap</code> 都执行 RDMA 注册。</strong></p>
+<h3 id="为什么本例直接改写函数入口"><a href="#为什么本例直接改写函数入口" class="headerlink" title="为什么本例直接改写函数入口"></a>为什么本例直接改写函数入口</h3><p>hook 不一定意味着修改机器码。UCX 也支持重定位拦截（reloc），而本例涉及的是称为 <strong>bistro</strong> 的内联 hook：直接把原函数入口改成跳转。</p>
+<p>这种方式有一个重要效果：只要调用到达被改写的入口，就会先进入 hook，不要求调用方通过某个可被重定位替换的 PLT/GOT 项。libc 内部的直接调用也可能因此被覆盖，本次 <code>pthread_create → mmap</code> 就到达了这个入口。</p>
+<p>在 <a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucm/mmap/install.c#L61" target="_blank" rel="noopener">UCX v1.18.0 的安装代码</a>中，<code>mmap</code> 对应的替代函数是 <code>ucm_override_mmap</code>。bistro 模式调用 <code>ucm_bistro_patch()</code> 安装补丁。</p>
+<p><a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucm/bistro/bistro_x86_64.c#L319" target="_blank" rel="noopener">x86-64 实现</a>在位移允许、且未强制远跳转时，写入五字节的 <code>E9 rel32</code>。</p>
+<p>后续到达该入口的调用路径变为：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">调用 mmap → 入口的 E9 跳转 → ucm_override_mmap → 内存事件处理与实际映射操作</span><br></pre></td></tr></table></figure>
+
+<p>真正建立映射的仍然是内核。bistro 模式的<a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucm/util/replace.h#L100" target="_blank" rel="noopener">原始操作路径</a>直接发起系统调用，避免再次进入已经被改写的 libc 入口。</p>
+<p>这也解释了为什么创建普通线程会碰到 UCX hook：<strong>入口改写作用于进程中的这段代码，不只作用于某次通信调用。</strong> 但它并不覆盖绕过该入口的直接系统调用，也不能据此认定所有 UCX 配置都使用内联 hook。</p>
+<blockquote>
+<p>现场 UCX 精确版本未取得，v1.18.0 仅用于核对实现路径。现场判断依据是跳转位移、进程映射和 <code>ucm_override_mmap</code> 符号位置。已加载的库还包括 PyTorch、Open MPI、UCC，但没有采集到具体业务请求的通信调用栈。</p>
+</blockquote>
+<h2 id="4-uprobe-撤销时，恢复了哪一份“原始内容”"><a href="#4-uprobe-撤销时，恢复了哪一份“原始内容”" class="headerlink" title="4. uprobe 撤销时，恢复了哪一份“原始内容”"></a>4. uprobe 撤销时，恢复了哪一份“原始内容”</h2><p>现在问题缩小了：谁会保留跳转位移，却把首字节 <code>E9</code> 换成 libc 文件中的 <code>F3</code>？此前运行过的 memleak 提供了一条线索。</p>
+<p>memleak 使用 uprobe 追踪 <code>malloc</code>、<code>mmap</code> 等函数。<strong>eBPF 负责命中后的采集逻辑，函数入口上的探针则由内核安装。</strong> uprobe 用文件 inode 和文件偏移标识探测位置，再应用到目标进程的映射。</p>
+<p>在本次 x86-64 路径中，内核用一字节的 <code>INT3</code>（<code>CC</code>）覆盖探测位置。CPU 执行到这里后触发断点异常，进入 uprobe 处理逻辑。</p>
+<h3 id="保存值来自文件页缓存"><a href="#保存值来自文件页缓存" class="headerlink" title="保存值来自文件页缓存"></a>保存值来自文件页缓存</h3><p>在上游 Linux v5.15 的 <a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L790" target="_blank" rel="noopener"><code>copy_insn()</code></a> 中，读取来源是：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line"><span class="class"><span class="keyword">struct</span> <span class="title">address_space</span> *<span class="title">mapping</span> = <span class="title">uprobe</span>-&gt;<span class="title">inode</span>-&gt;<span class="title">i_mapping</span>;</span></span><br><span class="line"><span class="keyword">loff_t</span> offs = uprobe-&gt;offset;</span><br><span class="line"><span class="keyword">void</span> *insn = &amp;uprobe-&gt;arch.insn;</span><br></pre></td></tr></table></figure>
+
+<p><code>__copy_insn()</code> 通过 <code>read_mapping_page()</code> 读取文件页缓存，将指令复制到 <code>uprobe-&gt;arch.insn</code>。</p>
+<p>但 UCX 改写的是进程私有代码页，不是 libc 文件。文件仍以 <code>F3 0F 1E FA</code> 开头，所以内核保存的内容也以 <code>F3</code> 开头。</p>
+<p><strong>文件中的原始指令，不等于进程安装探针前正在使用的指令。</strong> 这正是冲突的核心。</p>
+<h3 id="写入保留了当前页面的其他字节"><a href="#写入保留了当前页面的其他字节" class="headerlink" title="写入保留了当前页面的其他字节"></a>写入保留了当前页面的其他字节</h3><p>实际修改进程代码走的是 <a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L464" target="_blank" rel="noopener"><code>uprobe_write_opcode()</code></a>。其中两个连续操作说明了新页面从哪里来，以及改多少字节：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">copy_highpage(new_page, old_page);</span><br><span class="line">copy_to_page(new_page, vaddr, &amp;opcode, UPROBE_SWBP_INSN_SIZE);</span><br></pre></td></tr></table></figure>
+
+<p>先复制进程当前的页面，再只替换断点覆盖的部分。<a href="https://github.com/torvalds/linux/blob/v5.15/arch/x86/include/asm/uprobes.h#L20" target="_blank" rel="noopener">x86 定义</a>为：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">#<span class="meta-keyword">define</span> UPROBE_SWBP_INSN       0xcc</span></span><br><span class="line"><span class="meta">#<span class="meta-keyword">define</span> UPROBE_SWBP_INSN_SIZE     1</span></span><br></pre></td></tr></table></figure>
+
+<p>安装时写入 <code>CC</code>。撤销时，<a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L589" target="_blank" rel="noopener"><code>set_orig_insn()</code></a>通过同一路径，写回保存指令的首字节。</p>
+<p>也就是说：<strong>首字节取自文件保存值，其余字节保留自进程当前页面。</strong></p>
+<p>将这两个来源放到现场的五字节上，得到：</p>
+<table>
+<thead>
+<tr>
+<th>状态</th>
+<th>libc 文件中的入口</th>
+<th>进程内存中的入口</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>未改写</td>
+<td><code>F3 0F 1E FA 41</code></td>
+<td><code>F3 0F 1E FA 41</code></td>
+</tr>
+<tr>
+<td>UCX 安装跳转后</td>
+<td><code>F3 0F 1E FA 41</code></td>
+<td><code>E9 8B 44 7B FE</code></td>
+</tr>
+<tr>
+<td>uprobe 安装后</td>
+<td><code>F3 0F 1E FA 41</code></td>
+<td><code>CC 8B 44 7B FE</code></td>
+</tr>
+<tr>
+<td>uprobe 撤销后</td>
+<td><code>F3 0F 1E FA 41</code></td>
+<td><code>F3 8B 44 7B FE</code></td>
+</tr>
+</tbody></table>
+<p>内核保存的是 <code>F3</code>，覆盖的却是 <code>E9</code>。撤销后，<code>F3</code> 与 UCX 的四字节位移拼在一起，组成了现场那条错误指令。</p>
+<p>撤销代码还会检查页面能否重新使用文件页。本例仍残留四字节位移，页面不等于文件内容，因此损坏字节继续留在私有页中。</p>
+<p><strong>这里不需要并发竞争。</strong> UCX 安装跳转、memleak 安装探针、memleak 撤销探针，三步依次发生就足够。即使入口从未被执行，也能留下这组字节。</p>
+<blockquote>
+<p><a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L258" target="_blank" rel="noopener"><code>verify_opcode()</code></a>会检查当前位置是否仍是软件断点。本例撤销前是 <code>CC</code>，满足恢复条件。以上源码来自上游 v5.15，尚未逐项核对 Ubuntu <code>5.15.0-94</code> 的补丁集，因此还需要实验确认现场内核的实际行为。</p>
+</blockquote>
+<h2 id="5-用独立映射验证字节变化"><a href="#5-用独立映射验证字节变化" class="headerlink" title="5. 用独立映射验证字节变化"></a>5. 用独立映射验证字节变化</h2><h3 id="选择实际运行成功的工具"><a href="#选择实际运行成功的工具" class="headerlink" title="选择实际运行成功的工具"></a>选择实际运行成功的工具</h3><p>记录里有两个同名工具，不能混为一谈：</p>
+<table>
+<thead>
+<tr>
+<th>命令</th>
+<th>实现</th>
+<th>记录到的结果</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>/usr/sbin/memleak-bpfcc</code></td>
+<td>BCC Python 脚本</td>
+<td>缺少 kernel headers，在编译 BPF 模块时失败</td>
+</tr>
+<tr>
+<td><code>/usr/sbin/memleak -p 1 5 3</code></td>
+<td>日志与行为对应 libbpf-tools 实现</td>
+<td>正常输出过周期统计</td>
+</tr>
+</tbody></table>
+<p><a href="https://github.com/iovisor/bcc/blob/v0.29.1/tools/memleak.py#L464" target="_blank" rel="noopener">BCC Python 实现</a>在编译 BPF 模块成功后才安装探针，所以第一条失败命令尚未到达 <code>mmap</code> 探针安装步骤。</p>
+<p>第二条命令的 <code>-p 1</code> 指定目标 PID，<code>5 3</code> 表示每 5 秒报告一次、共 3 次。对照实验使用的正是这个实际运行成功的 <code>/usr/sbin/memleak</code>。两种实现的错误处理差异见附录。</p>
+<h3 id="只测安装与撤销，不执行被改写的代码"><a href="#只测安装与撤销，不执行被改写的代码" class="headerlink" title="只测安装与撤销，不执行被改写的代码"></a>只测安装与撤销，不执行被改写的代码</h3><p>实验只回答一个问题：<strong>在已有五字节跳转的映射上安装、撤销 uprobe，能否留下现场的混合字节？</strong></p>
+<p>实验脚本可下载：<a href="/asset/memray-ucx-uprobe/verify-uprobe-restore.py">verify-uprobe-restore.py</a>。它在原容器中运行，使用现场的 libc 和 <code>/usr/sbin/memleak</code>，以脚本自身的 PID 为探测目标。</p>
+<p>脚本先校验 libc 的 SHA256 和偏移 <code>0x1252f0</code> 处的 16 字节，确保固定偏移对应正确构建。</p>
+<p>随后复制 libc，并确认副本有独立的设备号、inode 组合。这样，探针定位到副本，不会定位到原 libc 文件。</p>
+<p>同一个副本建立两份 <code>MAP_PRIVATE</code> 映射：</p>
+<table>
+<thead>
+<tr>
+<th>映射</th>
+<th>初始入口</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>control</td>
+<td><code>F3 0F 1E FA 41 ...</code></td>
+<td>检查原始入口能否在撤销后恢复</td>
+</tr>
+<tr>
+<td>patched</td>
+<td><code>E9 8B 44 7B FE ...</code></td>
+<td>检查已有跳转在撤销后留下哪些字节</td>
+</tr>
+</tbody></table>
+<p>实验组先以可读、可写权限映射，写入补丁后再用 <code>mprotect()</code> 改成只读、可执行。上游 v5.15 的 <a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L121" target="_blank" rel="noopener"><code>valid_vma()</code></a>会排除可写映射，因此脚本确认两份映射都是 <code>r-xp</code> 后，才启动 memleak。</p>
+<p>memleak 通过 <code>-p</code> 指定脚本 PID，通过 <code>-O</code> 指定副本，每秒报告一次、共两次。脚本在安装前、运行中和退出后读取两份映射，最后检查磁盘副本是否改变。</p>
+<p><strong>两份映射都只用于读取字节，不执行其中的代码。</strong> 实验组的位移照抄现场，在新地址上并不指向有效的 UCX 目标。首次运行遇到的对象路径截断问题也放在附录。</p>
+<h3 id="实测结果：E9-→-CC-→-F3"><a href="#实测结果：E9-→-CC-→-F3" class="headerlink" title="实测结果：E9 → CC → F3"></a>实测结果：E9 → CC → F3</h3><p>调查记录中，在原容器执行：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">python3 verify-uprobe-restore.py /usr/sbin/memleak</span><br></pre></td></tr></table></figure>
+
+<p>以下摘录保留关键观测值，省略轮询中重复状态的输出：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line">libc SHA256: de259f5276c4a991f78bf87225d6b40e56edbffe0dcbc0ffca36ec7fe30f3f77</span><br><span class="line">Evidence directory: /tmp/ur-gfv8n1n1</span><br><span class="line">Source/copy device+inode: (2097292, 56099800) (2051, 2398963)</span><br><span class="line">Command: /usr/sbin/memleak -p 83885 -O /tmp/ur-gfv8n1n1/c.so 1 2</span><br><span class="line">before control: f3 0f 1e fa 41 f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">before patched: e9 8b 44 7b fe f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">during control: cc 0f 1e fa 41 f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">during patched: cc 8b 44 7b fe f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">after  control: f3 0f 1e fa 41 f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">after  patched: f3 8b 44 7b fe f7 c1 ff 0f 00 00 75 33 55 48 89</span><br><span class="line">Result: REPRODUCED</span><br></pre></td></tr></table></figure>
+
+<p>结果可以压缩成两行：</p>
+<ul>
+<li>对照组：<code>F3 → CC → F3</code>，恢复正常。</li>
+<li>实验组：<code>E9 → CC → F3</code>，后四字节始终为 <code>8B 44 7B FE</code>，最终 16 字节与故障现场相同。</li>
+</ul>
+<p><code>REPRODUCED</code> 还要求：捕获到实验组的 <code>CC</code>、memleak 无超时且退出码为 0、磁盘副本未变，以及两组最终字节准确匹配。</p>
+<p>这次实验确认：<strong>只需安装和撤销探针，就能破坏已有跳转；不需要执行 hook，也不需要触发断点。</strong></p>
+<h2 id="6-原进程的故障能确定到哪一步"><a href="#6-原进程的故障能确定到哪一步" class="headerlink" title="6. 原进程的故障能确定到哪一步"></a>6. 原进程的故障能确定到哪一步</h2><p>将源码与观测结果放在一起，原进程最符合现有证据的故障过程如下：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br><span class="line">13</span><br></pre></td><td class="code"><pre><span class="line">UCX 将 mmap 入口改为 E9 8B 44 7B FE</span><br><span class="line">    ↓</span><br><span class="line">memleak 安装 uprobe，入口变为 CC 8B 44 7B FE</span><br><span class="line">    ↓</span><br><span class="line">memleak 退出，内核恢复文件原指令的首字节 F3</span><br><span class="line">    ↓</span><br><span class="line">入口留下 F3 8B 44 7B FE</span><br><span class="line">    ↓</span><br><span class="line">Memray 通过 GDB 调用 memray_spawn_client</span><br><span class="line">    ↓</span><br><span class="line">pthread_create 为线程栈调用 mmap</span><br><span class="line">    ↓</span><br><span class="line">错误的 mov 读取 0xffffffffffffeffe，触发 SIGSEGV</span><br></pre></td></tr></table></figure>
+
+<p>每个判断对应的证据可以分别列出：</p>
+<table>
+<thead>
+<tr>
+<th>判断</th>
+<th>依据</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>故障发生在错误入口的内存读取处</td>
+<td>指令的有效地址计算与 <code>si_addr</code> 相同</td>
+</tr>
+<tr>
+<td>入口中四字节位移指向 UCX hook</td>
+<td><code>E9 rel32</code> 的目标地址与现场 <code>ucm_override_mmap</code> 符号重合</td>
+</tr>
+<tr>
+<td>实际 memleak 能留下这些损坏字节</td>
+<td>独立映射实验记录了 <code>E9 → CC → F3</code>，最终 16 字节匹配</td>
+</tr>
+<tr>
+<td>业务 PID 上曾成功运行过 memleak</td>
+<td>操作记录与周期统计输出</td>
+</tr>
+<tr>
+<td>该次运行就是原进程入口损坏的写入来源</td>
+<td>根据以上事实作出的历史归因，缺少原进程改写前的快照与写入瞬间记录</td>
+</tr>
+</tbody></table>
+<p><strong>机制已经复现，原进程的历史写入顺序还没有被完整记录。</strong> 缺少的是第一次 Memray attach 前的入口快照，以及该地址的写入审计。</p>
+<p>因此，本文把上述流程保留为最符合现有证据的解释，不把它写成已经抓到的历史事实。包含真实 UCX 初始化、业务运行和 Memray attach 的端到端复现，也仍未完成。</p>
+<h2 id="7-这次冲突说明了什么"><a href="#7-这次冲突说明了什么" class="headerlink" title="7. 这次冲突说明了什么"></a>7. 这次冲突说明了什么</h2><p>问题不在于“eBPF 与 UCX 天生不能共存”，也不在于 Memray 创建线程本身有错。<strong>本例的冲突是：内联 hook 已经修改了进程代码，uprobe 撤销时却按文件内容恢复首字节。</strong></p>
+<p>两者对“原始指令”的理解不同，恢复后的入口便既不是 libc 原指令，也不是 UCX 跳转。Memray 是这次故障的触发者；独立实验则证明，入口可以在此前安装、撤销探针时就已经损坏。</p>
+<p>对同一版本组合，后续验证应集中在三件事上：</p>
+<ol>
+<li>确认工具是否会改写同一函数入口，而不只看它是否使用 eBPF。</li>
+<li>在隔离环境中比较探针安装前、存在期间和撤销后的完整入口字节。</li>
+<li>另做执行实验，验证探针命中后是否仍进入正确的 hook，参数和返回值是否正常。</li>
+</ol>
+<p>本文结果限定于记录中的版本和实验条件，不据此推断所有内核、UCX 或 profiling 工具都会出现相同行为。</p>
+<h2 id="附录-A：环境与-libc-身份核对"><a href="#附录-A：环境与-libc-身份核对" class="headerlink" title="附录 A：环境与 libc 身份核对"></a>附录 A：环境与 libc 身份核对</h2><p>以下版本、地址与输出来自同一次现场调查：</p>
+<table>
+<thead>
+<tr>
+<th>项目</th>
+<th>现场信息</th>
+</tr>
+</thead>
+<tbody><tr>
+<td>架构与宿主机内核</td>
+<td>x86-64，<code>5.15.0-94-generic</code></td>
+</tr>
+<tr>
+<td>容器用户空间</td>
+<td>Ubuntu 24.04 noble</td>
+</tr>
+<tr>
+<td>Python</td>
+<td><code>3.12.3</code></td>
+</tr>
+<tr>
+<td>Memray</td>
+<td><code>1.20.0</code></td>
+</tr>
+<tr>
+<td>GDB</td>
+<td><code>15.1-1ubuntu1~24.04.1</code></td>
+</tr>
+<tr>
+<td>glibc 包</td>
+<td><code>libc6 2.39-0ubuntu8.5</code></td>
+</tr>
+<tr>
+<td>UCX 内存事件库</td>
+<td><code>/opt/hpcx/ucx/lib/libucm.so.0.0.0</code>，精确发行版本未取得</td>
+</tr>
+<tr>
+<td>实际成功运行的 memleak</td>
+<td><code>/usr/sbin/memleak</code>，日志与行为对应 libbpf-tools，精确构建版本未取得</td>
+</tr>
+</tbody></table>
+<p>容器用户空间版本不等于内核版本。本文内核分析对应宿主机的 <code>5.15.0-94-generic</code>。</p>
+<p>读取前核对了 <code>/proc/1/stat</code> 的启动时间字段，避免 PID 复用。包含故障地址的映射从 <code>0x7fc3785a3000</code> 开始，对应文件偏移 <code>0x125000</code>，因此：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">入口文件偏移 = 映射文件偏移 +（入口虚拟地址 - 映射起始地址）</span><br><span class="line">             = 0x125000 + (0x7fc3785a32f0 - 0x7fc3785a3000)</span><br><span class="line">             = 0x1252f0</span><br></pre></td></tr></table></figure>
+
+<p>映射文件与目标根目录下的 libc 具有相同 inode 和 Build ID。离线取得的 Ubuntu 官方库也匹配这个 Build ID：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">Build ID: 282c2c16e7b6600b0b22ea0c99010d2795752b5f</span><br><span class="line">SHA256:   de259f5276c4a991f78bf87225d6b40e56edbffe0dcbc0ffca36ec7fe30f3f77</span><br></pre></td></tr></table></figure>
+
+<p>文件身份核对排除了比较不同 libc 构建的情况。GDB detach 后的 <code>/proc/1/mem</code> 读取，则确认错误字节确实留在进程中。</p>
+<h2 id="附录-B：memleak-的实现与路径限制"><a href="#附录-B：memleak-的实现与路径限制" class="headerlink" title="附录 B：memleak 的实现与路径限制"></a>附录 B：memleak 的实现与路径限制</h2><h3 id="两种实现的失败处理不同"><a href="#两种实现的失败处理不同" class="headerlink" title="两种实现的失败处理不同"></a>两种实现的失败处理不同</h3><p>失败的 <code>memleak-bpfcc</code> 日志停在：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br></pre></td><td class="code"><pre><span class="line">Unable to find kernel headers.</span><br><span class="line">...</span><br><span class="line">bpf = BPF(text=bpf_source)</span><br><span class="line">Exception: Failed to compile BPF module &lt;text&gt;</span><br></pre></td></tr></table></figure>
+
+<p><a href="https://github.com/iovisor/bcc/blob/v0.29.1/tools/memleak.py#L464" target="_blank" rel="noopener">BCC v0.29.1 的 Python 实现</a>在这一步成功后才调用 <code>attach_probes()</code>。此外，它对 <code>mmap</code> 使用 <code>can_fail=True</code>，允许该探针安装失败后继续运行。</p>
+<p><a href="https://github.com/iovisor/bcc/blob/v0.29.1/libbpf-tools/memleak.c#L1029" target="_blank" rel="noopener">libbpf-tools 的对应实现</a>则检查 <code>mmap</code> 入口和返回探针的安装结果：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">ATTACH_UPROBE_CHECKED(skel, mmap, mmap_enter);</span><br><span class="line">ATTACH_URETPROBE_CHECKED(skel, mmap, mmap_exit);</span><br></pre></td></tr></table></figure>
+
+<p>任一安装失败都会退出安装函数并进入清理，全部成功后才进入周期报告循环。退出时释放探针连接，由内核移除探针。因此，周期统计输出是探针安装通过的一条线索。</p>
+<p>本文引用 v0.29.1，是因为日志、探针逻辑与下面的路径截断行为都与现场相符。实际二进制的包归属、版本和哈希尚未取得。</p>
+<h3 id="首次实验因对象路径截断而失败"><a href="#首次实验因对象路径截断而失败" class="headerlink" title="首次实验因对象路径截断而失败"></a>首次实验因对象路径截断而失败</h3><p>首次运行得到 <code>INCONCLUSIVE</code>，安装日志为：</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br></pre></td><td class="code"><pre><span class="line">libbpf: elf: failed to open /tmp/uprobe-restore-0b5_rgb8/li: No such file or directory</span><br><span class="line">no program attached for malloc_enter: No such file or directory</span><br><span class="line">failed to attach uprobes</span><br></pre></td></tr></table></figure>
+
+<p>传入的完整路径是 <code>/tmp/uprobe-restore-0b5_rgb8/libc-copy.so</code>，共 41 个 ASCII 字节。日志中只剩前 31 字节。</p>
+<p><a href="https://github.com/iovisor/bcc/blob/v0.29.1/libbpf-tools/memleak.c#L43" target="_blank" rel="noopener">该实现的对象路径字段</a>为 <code>char object[32]</code>，处理 <code>-O</code> 时使用：</p>
+<figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line"><span class="built_in">strncpy</span>(env.object, arg, <span class="keyword">sizeof</span>(env.object) - <span class="number">1</span>);</span><br></pre></td></tr></table></figure>
+
+<p>被截断的路径不存在，因此程序在第一个 <code>malloc_enter</code> 探针处就退出了，还未安装 <code>mmap</code> 探针。</p>
+<p>改用 <code>/tmp/ur-xxxxxxxx/c.so</code> 后，路径缩短为 21 字节。脚本也加入了长度检查，再进行正文中的有效实验。</p>
+<h2 id="附录-C：几个容易混淆的问题"><a href="#附录-C：几个容易混淆的问题" class="headerlink" title="附录 C：几个容易混淆的问题"></a>附录 C：几个容易混淆的问题</h2><h3 id="为什么没有认定是-GDB-恢复错了断点"><a href="#为什么没有认定是-GDB-恢复错了断点" class="headerlink" title="为什么没有认定是 GDB 恢复错了断点"></a>为什么没有认定是 GDB 恢复错了断点</h3><p><a href="https://github.com/bloomberg/memray/blob/v1.20.0/src/memray/commands/_attach.gdb" target="_blank" rel="noopener">Memray 1.20.0 的 attach 脚本</a>在 <code>malloc</code>、<code>calloc</code> 和 Python 分配函数等位置设置断点。命中后删除断点，再加载注入库并调用 <code>memray_spawn_client()</code>。</p>
+<p>脚本没有在 <code>mmap</code> 入口设置断点，已有日志也没有记录 GDB 在该地址恢复 <code>F3</code>。相比之下，memleak 有独立实验中相同字节变化的直接支持。但这仍不能代替原进程的历史写入记录。</p>
+<h3 id="入口坏了，为什么进程还能继续存活"><a href="#入口坏了，为什么进程还能继续存活" class="headerlink" title="入口坏了，为什么进程还能继续存活"></a>入口坏了，为什么进程还能继续存活</h3><p>损坏发生在 launcher 的地址空间，worker 是其他进程，需要分别检查。launcher 已有线程也可能继续等待，或执行不经过这个入口的代码。</p>
+<p>直接发起 <code>mmap</code> 系统调用的代码会绕过 libc 入口，复用已有内存也未必需要建立新映射。现场的 <code>mmap</code>、<code>mmap64</code>、<code>__mmap</code> 则是同地址别名，不能通过换一个符号名绕过损坏。</p>
+<p>此外，attach 脚本设置了 <code>unwindonsignal</code>。inferior call 收到 <code>SIGSEGV</code> 后，GDB 恢复调用前的上下文，再 detach。现场进程继续存活，与此相符；调查前后 PID 和启动时间也没有变化。</p>
+<p>这里恢复的是调用上下文，<strong>不是事务回滚</strong>。期间的内存写入、库加载和其他线程动作不会自动撤销。普通未处理的 <code>SIGSEGV</code> 通常会终止整个进程，也不能靠换到一个新线程中执行来隔离。</p>
+<h3 id="实验是否验证了探针命中后的执行"><a href="#实验是否验证了探针命中后的执行" class="headerlink" title="实验是否验证了探针命中后的执行"></a>实验是否验证了探针命中后的执行</h3><p>没有。两份映射都未执行，实验只验证安装和撤销产生的字节变化。</p>
+<p>探针命中后，内核还要执行或模拟保存的指令；需要异地执行时，会使用 XOL（execute out of line）指令区。但本例保存的是文件指令，进程原本准备执行的却是 UCX 跳转。</p>
+<p>因此，探针存在期间能否正确进入 <code>ucm_override_mmap</code>，以及参数和返回值是否正确，需要另设执行实验。</p>
+<h2 id="附录-D：复现脚本用法"><a href="#附录-D：复现脚本用法" class="headerlink" title="附录 D：复现脚本用法"></a>附录 D：复现脚本用法</h2><p>下载<a href="/asset/memray-ucx-uprobe/verify-uprobe-restore.py">完整实验脚本</a>后，显式指定现场实际使用的 memleak 运行：</p>
+<figure class="highlight bash"><table><tr><td class="gutter"><pre><span class="line">1</span><br></pre></td><td class="code"><pre><span class="line">python3 verify-uprobe-restore.py /usr/sbin/memleak</span><br></pre></td></tr></table></figure>
+
+<p>省略参数时，脚本会查找 <code>memleak-bpfcc</code>。要复现实测组合，应显式传入 <code>/usr/sbin/memleak</code>，不要混用两个工具。</p>
+<p>运行前提：</p>
+<ul>
+<li>Linux x86-64，且已具备加载、附着用户态 BPF 探针的条件。</li>
+<li>使用已核对哈希的 libc。其他构建需要重新解析符号和偏移，不能直接沿用 <code>0x1252f0</code>。</li>
+<li>在隔离测试环境运行；不要直接在业务进程入口上试写补丁。</li>
+</ul>
+<p>脚本每 20 毫秒读取一次字节，最多轮询 60 秒。超时后依次尝试 <code>SIGINT</code>、<code>SIGTERM</code>、<code>SIGKILL</code> 终止测试子进程，每次最多等待 5 秒。这些只是实验的观察和超时参数。</p>
+<p>若未捕获到 <code>CC</code>，输出为 <code>INCONCLUSIVE</code>，不能当作“没有冲突”。应结合日志确认探针是否安装、采样窗口是否覆盖探针存在的时段。</p>
+<p>输出目录保留 <code>maps.txt</code>、<code>memleak.log</code>、<code>result.json</code> 和 libc 副本。<code>result.json</code> 记录内核、PID、设备号与 inode、实际命令、观测字节及退出状态，供后续比较。</p>
+<h2 id="参考资料"><a href="#参考资料" class="headerlink" title="参考资料"></a>参考资料</h2><ul>
+<li>Memray 1.20.0：<a href="https://github.com/bloomberg/memray/blob/v1.20.0/src/memray/commands/_attach.gdb" target="_blank" rel="noopener">GDB attach 脚本</a>、<a href="https://github.com/bloomberg/memray/blob/v1.20.0/src/memray/_memray/inject.cpp#L256" target="_blank" rel="noopener">辅助线程注入代码</a>。</li>
+<li>UCX v1.18.0：<a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucm/mmap/install.c#L61" target="_blank" rel="noopener">内存事件与 mmap hook 安装</a>、<a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucm/bistro/bistro_x86_64.c#L319" target="_blank" rel="noopener">x86-64 跳转补丁</a>、<a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucm/util/replace.h#L100" target="_blank" rel="noopener">bistro 模式的系统调用路径</a>、<a href="https://github.com/openucx/ucx/blob/v1.18.0/src/ucs/memory/rcache.c#L618" target="_blank" rel="noopener">注册缓存的映射释放回调</a>。</li>
+<li>Linux v5.15：<a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L790" target="_blank" rel="noopener">原指令读取</a>、<a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L464" target="_blank" rel="noopener">进程页改写</a>、<a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L589" target="_blank" rel="noopener">恢复入口</a>、<a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L258" target="_blank" rel="noopener">撤销前检查</a>、<a href="https://github.com/torvalds/linux/blob/v5.15/kernel/events/uprobes.c#L121" target="_blank" rel="noopener">映射条件</a>、<a href="https://github.com/torvalds/linux/blob/v5.15/arch/x86/include/asm/uprobes.h#L20" target="_blank" rel="noopener">x86 断点定义</a>。</li>
+<li>BCC v0.29.1：<a href="https://github.com/iovisor/bcc/blob/v0.29.1/tools/memleak.py#L464" target="_blank" rel="noopener">Python memleak</a>、libbpf-tools 的<a href="https://github.com/iovisor/bcc/blob/v0.29.1/libbpf-tools/memleak.c#L1029" target="_blank" rel="noopener">探针安装</a>与<a href="https://github.com/iovisor/bcc/blob/v0.29.1/libbpf-tools/memleak.c#L43" target="_blank" rel="noopener">对象路径字段</a>。</li>
+<li><a href="https://launchpad.net/ubuntu/+archive/primary/+files/libc6_2.39-0ubuntu8.5_amd64.deb" target="_blank" rel="noopener">Ubuntu libc6 2.39-0ubuntu8.5 amd64 官方包</a>，调查中用于核对现场 Build ID、符号和指令。</li>
+</ul>
+
+      
+    </div>
+
+    <div>
+      
+        
+
+      
+    </div>
+
+    <div>
+      
+        
+  <div style="padding: 10px 0; margin: 20px auto; width: 90%; text-align: center;">
+    <div></div>
+    <button id="rewardButton" disable="enable" onclick="var qr = document.getElementById('QR'); if (qr.style.display === 'none') {qr.style.display='block';} else {qr.style.display='none'}">
+      <span>赏</span>
+    </button>
+    <div id="QR" style="display: none;">
+      
+        <div id="wechat" style="display: inline-block">
+          <img id="wechat_qr" src="/img/fkm/wxfk.jpg" alt="Calvin Neo WeChat Pay"/>
+          <p>微信打赏</p>
+        </div>
+      
+      
+        <div id="alipay" style="display: inline-block">
+          <img id="alipay_qr" src="/img/fkm/zfbfk.jpg" alt="Calvin Neo Alipay"/>
+          <p>支付宝打赏</p>
+        </div>
+      
+    </div>
+  </div>
+
+
+      
+    </div>
+
+    <div>
+      
+        
+
+      
+    </div>
+
+    <footer class="post-footer">
+      
+        <div class="post-tags">
+          
+            <a href="/tags/Linux/" rel="tag"># Linux</a>
+          
+            <a href="/tags/内存管理/" rel="tag"># 内存管理</a>
+          
+            <a href="/tags/AIGen/" rel="tag"># AIGen</a>
+          
+            <a href="/tags/profiling/" rel="tag"># profiling</a>
+          
+            <a href="/tags/RDMA/" rel="tag"># RDMA</a>
+          
+        </div>
+      
+
+      
+        
+      
+
+      
+        <div class="post-nav">
+          <div class="post-nav-next post-nav-item">
+            
+              <a href="/2026/10/14/rdma-visibility/" rel="next" title="一个 RDMA visibility 问题的讨论">
+                <i class="fa fa-chevron-left"></i> 一个 RDMA visibility 问题的讨论
+              </a>
+            
+          </div>
+
+          <span class="post-nav-divider"></span>
+
+          <div class="post-nav-prev post-nav-item">
+            
+          </div>
+        </div>
+      
+
+      
+      
+    </footer>
+  </article>
+
+
+
+    <div class="post-spread">
+      
+    </div>
+  </div>
+
+
+          </div>
+          
+
+
+          
+  <div class="comments" id="comments">
+    
+      <div id="disqus_thread">
+        <noscript>
+          Please enable JavaScript to view the
+          <a href="https://disqus.com/?ref_noscript">comments powered by Disqus.</a>
+        </noscript>
+      </div>
+    
+  </div>
+
+
+        </div>
+        
+          
+  
+  <div class="sidebar-toggle">
+    <div class="sidebar-toggle-line-wrap">
+      <span class="sidebar-toggle-line sidebar-toggle-line-first"></span>
+      <span class="sidebar-toggle-line sidebar-toggle-line-middle"></span>
+      <span class="sidebar-toggle-line sidebar-toggle-line-last"></span>
+    </div>
+  </div>
+
+  <aside id="sidebar" class="sidebar">
+    <div class="sidebar-inner">
+
+      
+
+      
+        <ul class="sidebar-nav motion-element">
+          <li class="sidebar-nav-toc sidebar-nav-active" data-target="post-toc-wrap" >
+            文章目录
+          </li>
+          <li class="sidebar-nav-overview" data-target="site-overview">
+            站点概览
+          </li>
+        </ul>
+      
+
+      <section class="site-overview sidebar-panel">
+        <div class="site-author motion-element" itemprop="author" itemscope itemtype="http://schema.org/Person">
+          <img class="site-author-image" itemprop="image"
+               src="/favicon.jpg"
+               alt="Calvin Neo" />
+          <p class="site-author-name" itemprop="name">Calvin Neo</p>
+           
+              <p class="site-description motion-element" itemprop="description"></p>
+          
+        </div>
+        <nav class="site-state motion-element">
+
+          
+            <div class="site-state-item site-state-posts">
+              <a href="/archives">
+                <span class="site-state-item-count">282</span>
+                <span class="site-state-item-name">日志</span>
+              </a>
+            </div>
+          
+
+          
+
+          
+            
+            
+            <div class="site-state-item site-state-tags">
+              <a href="/tags/index.html">
+                <span class="site-state-item-count">154</span>
+                <span class="site-state-item-name">标签</span>
+              </a>
+            </div>
+          
+
+        </nav>
+
+        
+          <div class="feed-link motion-element">
+            <a href="/atom.xml" rel="alternate">
+              <i class="fa fa-rss"></i>
+              RSS
+            </a>
+          </div>
+        
+
+        <div class="links-of-author motion-element">
+          
+            
+              <span class="links-of-author-item">
+                <a href="https://github.com/CalvinNeo" target="_blank" title="GitHub">
+                  
+                    <i class="fa fa-fw fa-github"></i>
+                  
+                  GitHub
+                </a>
+              </span>
+            
+              <span class="links-of-author-item">
+                <a href="https://twitter.com/CalvinNeo0" target="_blank" title="Twitter">
+                  
+                    <i class="fa fa-fw fa-twitter"></i>
+                  
+                  Twitter
+                </a>
+              </span>
+            
+              <span class="links-of-author-item">
+                <a href="http://weibo.com/u/1568200035" target="_blank" title="Weibo">
+                  
+                    <i class="fa fa-fw fa-weibo"></i>
+                  
+                  Weibo
+                </a>
+              </span>
+            
+          
+        </div>
+
+        
+        
+
+        
+        
+          <div class="links-of-blogroll motion-element links-of-blogroll-inline">
+            <div class="links-of-blogroll-title">
+              <i class="fa  fa-fw fa-globe"></i>
+              Links
+            </div>
+            <ul class="links-of-blogroll-list">
+              
+                <li class="links-of-blogroll-item">
+                  <a href="http://xqq.im/" title="xqq" target="_blank">xqq</a>
+                </li>
+              
+                <li class="links-of-blogroll-item">
+                  <a href="https://www.lovelywen.com/" title="wenwen" target="_blank">wenwen</a>
+                </li>
+              
+                <li class="links-of-blogroll-item">
+                  <a href="https://smlight.github.io/blog/" title="zyyyyy" target="_blank">zyyyyy</a>
+                </li>
+              
+            </ul>
+          </div>
+        
+
+        
+
+
+      </section>
+
+      
+      <!--noindex-->
+        <section class="post-toc-wrap motion-element sidebar-panel sidebar-panel-active">
+          <div class="post-toc">
+
+            
+              
+            
+
+            
+              <div class="post-toc-content"><ol class="nav"><li class="nav-item nav-level-2"><a class="nav-link" href="#1-Memray-为什么会调用-mmap"><span class="nav-number">1.</span> <span class="nav-text">1. Memray 为什么会调用 mmap</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#2-mmap-入口已经变成了混合指令"><span class="nav-number">2.</span> <span class="nav-text">2. mmap 入口已经变成了混合指令</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#内存中的入口与-libc-文件不同"><span class="nav-number">2.1.</span> <span class="nav-text">内存中的入口与 libc 文件不同</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#错误指令解释了本次-SIGSEGV"><span class="nav-number">2.2.</span> <span class="nav-text">错误指令解释了本次 SIGSEGV</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#后四字节指向-UCX"><span class="nav-number">2.3.</span> <span class="nav-text">后四字节指向 UCX</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#3-UCX-为什么需要-hook-内存函数"><span class="nav-number">3.</span> <span class="nav-text">3. UCX 为什么需要 hook 内存函数</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#注册缓存避免反复注册"><span class="nav-number">3.1.</span> <span class="nav-text">注册缓存避免反复注册</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#地址相同，不代表还是原来的内存"><span class="nav-number">3.2.</span> <span class="nav-text">地址相同，不代表还是原来的内存</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#为什么要拦截-mmap，而不只盯着通信调用"><span class="nav-number">3.3.</span> <span class="nav-text">为什么要拦截 mmap，而不只盯着通信调用</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#为什么本例直接改写函数入口"><span class="nav-number">3.4.</span> <span class="nav-text">为什么本例直接改写函数入口</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#4-uprobe-撤销时，恢复了哪一份“原始内容”"><span class="nav-number">4.</span> <span class="nav-text">4. uprobe 撤销时，恢复了哪一份“原始内容”</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#保存值来自文件页缓存"><span class="nav-number">4.1.</span> <span class="nav-text">保存值来自文件页缓存</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#写入保留了当前页面的其他字节"><span class="nav-number">4.2.</span> <span class="nav-text">写入保留了当前页面的其他字节</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#5-用独立映射验证字节变化"><span class="nav-number">5.</span> <span class="nav-text">5. 用独立映射验证字节变化</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#选择实际运行成功的工具"><span class="nav-number">5.1.</span> <span class="nav-text">选择实际运行成功的工具</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#只测安装与撤销，不执行被改写的代码"><span class="nav-number">5.2.</span> <span class="nav-text">只测安装与撤销，不执行被改写的代码</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#实测结果：E9-→-CC-→-F3"><span class="nav-number">5.3.</span> <span class="nav-text">实测结果：E9 → CC → F3</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#6-原进程的故障能确定到哪一步"><span class="nav-number">6.</span> <span class="nav-text">6. 原进程的故障能确定到哪一步</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#7-这次冲突说明了什么"><span class="nav-number">7.</span> <span class="nav-text">7. 这次冲突说明了什么</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#附录-A：环境与-libc-身份核对"><span class="nav-number">8.</span> <span class="nav-text">附录 A：环境与 libc 身份核对</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#附录-B：memleak-的实现与路径限制"><span class="nav-number">9.</span> <span class="nav-text">附录 B：memleak 的实现与路径限制</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#两种实现的失败处理不同"><span class="nav-number">9.1.</span> <span class="nav-text">两种实现的失败处理不同</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#首次实验因对象路径截断而失败"><span class="nav-number">9.2.</span> <span class="nav-text">首次实验因对象路径截断而失败</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#附录-C：几个容易混淆的问题"><span class="nav-number">10.</span> <span class="nav-text">附录 C：几个容易混淆的问题</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#为什么没有认定是-GDB-恢复错了断点"><span class="nav-number">10.1.</span> <span class="nav-text">为什么没有认定是 GDB 恢复错了断点</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#入口坏了，为什么进程还能继续存活"><span class="nav-number">10.2.</span> <span class="nav-text">入口坏了，为什么进程还能继续存活</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#实验是否验证了探针命中后的执行"><span class="nav-number">10.3.</span> <span class="nav-text">实验是否验证了探针命中后的执行</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#附录-D：复现脚本用法"><span class="nav-number">11.</span> <span class="nav-text">附录 D：复现脚本用法</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#参考资料"><span class="nav-number">12.</span> <span class="nav-text">参考资料</span></a></li></ol></div>
+            
+
+          </div>
+        </section>
+      <!--/noindex-->
+      
+
+      
+
+    </div>
+  </aside>
+
+
+        
+      </div>
+    </main>
+
+    <footer id="footer" class="footer">
+      <div class="footer-inner">
+        <div class="copyright">
+  
+  &copy;  2015 - 
+  <span itemprop="copyrightYear">2026</span>
+  <span class="with-love">
+    <i class="fa fa-heart"></i>
+  </span>
+  <span class="author" itemprop="copyrightHolder">Calvin Neo</span>
+  <span> &nbsp; Hosted by <a href="https://pages.coding.me" style="font-weight: bold">Coding Pages</a></span>
+</div>
+<div>
+  <span><a href="/about/yytl/">版权声明</a></span>
+</div>
+
+
+<div class="powered-by">
+  由 <a class="theme-link" href="https://hexo.io">Hexo</a> 强力驱动
+</div>
+
+<div class="theme-info">
+  主题 -
+  <a class="theme-link" href="https://github.com/iissnan/hexo-theme-next">
+    NexT.Muse 
+  </a>
+</div>
+
+
+        
+<div class="busuanzi-count">
+  <script async src="//busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js"></script>
+  
+    <span class="site-uv">
+      <i class="fa fa-user"></i>
+      <span class="busuanzi-value" id="busuanzi_value_site_uv"></span>
+      
+    </span>
+  
+
+  
+    <span class="site-pv">
+      <i class="fa fa-eye"></i>
+      <span class="busuanzi-value" id="busuanzi_value_site_pv"></span>
+      
+    </span>
+  
+</div>
+
+
+        
+      </div>
+    </footer>
+
+    
+      <div class="back-to-top">
+        <i class="fa fa-arrow-up"></i>
+        
+      </div>
+    
+
+  </div>
+
+  
+
+<script type="text/javascript">
+  if (Object.prototype.toString.call(window.Promise) !== '[object Function]') {
+    window.Promise = null;
+  }
+</script>
+
+
+
+
+
+
+
+
+
+  
+
+
+
+
+
+
+
+
+
+
+
+
+  
+  <script type="text/javascript" src="/lib/jquery/index.js?v=2.1.3"></script>
+
+  
+  <script type="text/javascript" src="/lib/fastclick/lib/fastclick.min.js?v=1.0.6"></script>
+
+  
+  <script type="text/javascript" src="/lib/jquery_lazyload/jquery.lazyload.js?v=1.9.7"></script>
+
+  
+  <script type="text/javascript" src="/lib/velocity/velocity.min.js?v=1.2.1"></script>
+
+  
+  <script type="text/javascript" src="/lib/velocity/velocity.ui.min.js?v=1.2.1"></script>
+
+  
+  <script type="text/javascript" src="/lib/fancybox/source/jquery.fancybox.pack.js?v=2.1.5"></script>
+
+
+  
+
+
+  <script type="text/javascript" src="/js/src/utils.js?v=5.1.1"></script>
+
+  <script type="text/javascript" src="/js/src/motion.js?v=5.1.1"></script>
+
+
+
+  
+  
+
+  
+  <script type="text/javascript" src="/js/src/scrollspy.js?v=5.1.1"></script>
+<script type="text/javascript" src="/js/src/post-details.js?v=5.1.1"></script>
+
+
+
+  
+
+
+  <script type="text/javascript" src="/js/src/bootstrap.js?v=5.1.1"></script>
+
+
+
+  
+
+
+  
+
+    
+
+    
+      <script type="text/javascript">
+        var disqus_config = function () {
+          this.page.url = 'http://www.calvinneo.com/2026/10/19/memray-ucx-uprobe-investigation/';
+          this.page.identifier = '2026/10/19/memray-ucx-uprobe-investigation/';
+          this.page.title = 'uprobe 撤销与 UCX 内联 hook 的冲突';
+        };
+        var d = document, s = d.createElement('script');
+        s.src = 'https://calvinneo.disqus.com/embed.js';
+        s.setAttribute('data-timestamp', '' + +new Date());
+        (d.head || d.body).appendChild(s);
+      </script>
+    
+
+  
+
+
+
+
+	
+
+
+
+
+
+  
+
+
+
+
+
+  
+
+
+
+
+
+
+
+
+  
+
+  <script type="text/javascript">
+    // Popup Window;
+    var isfetched = false;
+    // Search DB path;
+    var search_path = "search.xml";
+    if (search_path.length === 0) {
+      search_path = "search.xml";
+    }
+    var path = "/" + search_path;
+    // monitor main search box;
+
+    var onPopupClose = function (e) {
+      $('.popup').hide();
+      $('#local-search-input').val('');
+      $('.search-result-list').remove();
+      $('#no-result').remove();
+      $(".local-search-pop-overlay").remove();
+      $('body').css('overflow', '');
+    }
+
+    function proceedsearch() {
+      $("body")
+        .append('<div class="search-popup-overlay local-search-pop-overlay"></div>')
+        .css('overflow', 'hidden');
+      $('.search-popup-overlay').click(onPopupClose);
+      $('.popup').toggle();
+      $('#local-search-input').focus();
+    }
+
+    // search function;
+    var searchFunc = function(path, search_id, content_id) {
+      'use strict';
+      $.ajax({
+        url: path,
+        dataType: "xml",
+        async: true,
+        success: function( xmlResponse ) {
+          // get the contents from search data
+          isfetched = true;
+          $('.popup').detach().appendTo('.header-inner');
+          var datas = $( "entry", xmlResponse ).map(function() {
+            return {
+              title: $( "title", this ).text(),
+              content: $("content",this).text(),
+              url: $( "url" , this).text()
+            };
+          }).get();
+          var input = document.getElementById(search_id);
+          var resultContent = document.getElementById(content_id);
+          var inputEventFunction = function() {
+            var searchText = input.value.trim().toLowerCase();
+            var keywords = searchText.split(/[\s\-]+/);
+            if (keywords.length > 1) {
+              keywords.push(searchText);
+            }
+            var resultItems = [];
+            if (searchText.length > 0) {
+              // perform local searching
+              datas.forEach(function(data) {
+                var isMatch = false;
+                var hitCount = 0;
+                var searchTextCount = 0;
+                var title = data.title.trim();
+                var titleInLowerCase = title.toLowerCase();
+                var content = data.content.trim().replace(/<[^>]+>/g,"");
+                var contentInLowerCase = content.toLowerCase();
+                var articleUrl = decodeURIComponent(data.url);
+                var indexOfTitle = [];
+                var indexOfContent = [];
+                // only match articles with not empty titles
+                if(title != '') {
+                  keywords.forEach(function(keyword) {
+                    function getIndexByWord(word, text, caseSensitive) {
+                      var wordLen = word.length;
+                      if (wordLen === 0) {
+                        return [];
+                      }
+                      var startPosition = 0, position = [], index = [];
+                      if (!caseSensitive) {
+                        text = text.toLowerCase();
+                        word = word.toLowerCase();
+                      }
+                      while ((position = text.indexOf(word, startPosition)) > -1) {
+                        index.push({position: position, word: word});
+                        startPosition = position + wordLen;
+                      }
+                      return index;
+                    }
+
+                    indexOfTitle = indexOfTitle.concat(getIndexByWord(keyword, titleInLowerCase, false));
+                    indexOfContent = indexOfContent.concat(getIndexByWord(keyword, contentInLowerCase, false));
+                  });
+                  if (indexOfTitle.length > 0 || indexOfContent.length > 0) {
+                    isMatch = true;
+                    hitCount = indexOfTitle.length + indexOfContent.length;
+                  }
+                }
+
+                // show search results
+
+                if (isMatch) {
+                  // sort index by position of keyword
+
+                  [indexOfTitle, indexOfContent].forEach(function (index) {
+                    index.sort(function (itemLeft, itemRight) {
+                      if (itemRight.position !== itemLeft.position) {
+                        return itemRight.position - itemLeft.position;
+                      } else {
+                        return itemLeft.word.length - itemRight.word.length;
+                      }
+                    });
+                  });
+
+                  // merge hits into slices
+
+                  function mergeIntoSlice(text, start, end, index) {
+                    var item = index[index.length - 1];
+                    var position = item.position;
+                    var word = item.word;
+                    var hits = [];
+                    var searchTextCountInSlice = 0;
+                    while (position + word.length <= end && index.length != 0) {
+                      if (word === searchText) {
+                        searchTextCountInSlice++;
+                      }
+                      hits.push({position: position, length: word.length});
+                      var wordEnd = position + word.length;
+
+                      // move to next position of hit
+
+                      index.pop();
+                      while (index.length != 0) {
+                        item = index[index.length - 1];
+                        position = item.position;
+                        word = item.word;
+                        if (wordEnd > position) {
+                          index.pop();
+                        } else {
+                          break;
+                        }
+                      }
+                    }
+                    searchTextCount += searchTextCountInSlice;
+                    return {
+                      hits: hits,
+                      start: start,
+                      end: end,
+                      searchTextCount: searchTextCountInSlice
+                    };
+                  }
+
+                  var slicesOfTitle = [];
+                  if (indexOfTitle.length != 0) {
+                    slicesOfTitle.push(mergeIntoSlice(title, 0, title.length, indexOfTitle));
+                  }
+
+                  var slicesOfContent = [];
+                  while (indexOfContent.length != 0) {
+                    var item = indexOfContent[indexOfContent.length - 1];
+                    var position = item.position;
+                    var word = item.word;
+                    // cut out 100 characters
+                    var start = position - 20;
+                    var end = position + 80;
+                    if(start < 0){
+                      start = 0;
+                    }
+                    if (end < position + word.length) {
+                      end = position + word.length;
+                    }
+                    if(end > content.length){
+                      end = content.length;
+                    }
+                    slicesOfContent.push(mergeIntoSlice(content, start, end, indexOfContent));
+                  }
+
+                  // sort slices in content by search text's count and hits' count
+
+                  slicesOfContent.sort(function (sliceLeft, sliceRight) {
+                    if (sliceLeft.searchTextCount !== sliceRight.searchTextCount) {
+                      return sliceRight.searchTextCount - sliceLeft.searchTextCount;
+                    } else if (sliceLeft.hits.length !== sliceRight.hits.length) {
+                      return sliceRight.hits.length - sliceLeft.hits.length;
+                    } else {
+                      return sliceLeft.start - sliceRight.start;
+                    }
+                  });
+
+                  // select top N slices in content
+
+                  var upperBound = parseInt('1');
+                  if (upperBound >= 0) {
+                    slicesOfContent = slicesOfContent.slice(0, upperBound);
+                  }
+
+                  // highlight title and content
+
+                  function highlightKeyword(text, slice) {
+                    var result = '';
+                    var prevEnd = slice.start;
+                    slice.hits.forEach(function (hit) {
+                      result += text.substring(prevEnd, hit.position);
+                      var end = hit.position + hit.length;
+                      result += '<b class="search-keyword">' + text.substring(hit.position, end) + '</b>';
+                      prevEnd = end;
+                    });
+                    result += text.substring(prevEnd, slice.end);
+                    return result;
+                  }
+
+                  var resultItem = '';
+
+                  if (slicesOfTitle.length != 0) {
+                    resultItem += "<li><a href='" + articleUrl + "' class='search-result-title'>" + highlightKeyword(title, slicesOfTitle[0]) + "</a>";
+                  } else {
+                    resultItem += "<li><a href='" + articleUrl + "' class='search-result-title'>" + title + "</a>";
+                  }
+
+                  slicesOfContent.forEach(function (slice) {
+                    resultItem += "<a href='" + articleUrl + "'>" +
+                      "<p class=\"search-result\">" + highlightKeyword(content, slice) +
+                      "...</p>" + "</a>";
+                  });
+
+                  resultItem += "</li>";
+                  resultItems.push({
+                    item: resultItem,
+                    searchTextCount: searchTextCount,
+                    hitCount: hitCount,
+                    id: resultItems.length
+                  });
+                }
+              })
+            };
+            if (keywords.length === 1 && keywords[0] === "") {
+              resultContent.innerHTML = '<div id="no-result"><i class="fa fa-search fa-5x" /></div>'
+            } else if (resultItems.length === 0) {
+              resultContent.innerHTML = '<div id="no-result"><i class="fa fa-frown-o fa-5x" /></div>'
+            } else {
+              resultItems.sort(function (resultLeft, resultRight) {
+                if (resultLeft.searchTextCount !== resultRight.searchTextCount) {
+                  return resultRight.searchTextCount - resultLeft.searchTextCount;
+                } else if (resultLeft.hitCount !== resultRight.hitCount) {
+                  return resultRight.hitCount - resultLeft.hitCount;
+                } else {
+                  return resultRight.id - resultLeft.id;
+                }
+              });
+              var searchResultList = '<ul class=\"search-result-list\">';
+              resultItems.forEach(function (result) {
+                searchResultList += result.item;
+              })
+              searchResultList += "</ul>";
+              resultContent.innerHTML = searchResultList;
+            }
+          }
+
+          if ('auto' === 'auto') {
+            input.addEventListener('input', inputEventFunction);
+          } else {
+            $('.search-icon').click(inputEventFunction);
+            input.addEventListener('keypress', function (event) {
+              if (event.keyCode === 13) {
+                inputEventFunction();
+              }
+            });
+          }
+          proceedsearch();
+        }
+      });}
+
+    // handle and trigger popup window;
+    $('.popup-trigger').click(function(e) {
+      e.stopPropagation();
+      if (isfetched === false) {
+        searchFunc(path, 'local-search-input', 'local-search-result');
+      } else {
+        proceedsearch();
+      };
+    });
+
+    $('.popup-btn-close').click(onPopupClose);
+    $('.popup').click(function(e){
+      e.stopPropagation();
+    });
+    $(document).on('keyup', function (event) {
+      var shouldDismissSearchPopup = event.which === 27 &&
+        $('.search-popup').is(':visible');
+      if (shouldDismissSearchPopup) {
+        onPopupClose();
+      }
+    });
+  </script>
+
+
+
+
+
+  
+
+  
+
+  
+
+  
+
+  
+
+</body>
+</html>

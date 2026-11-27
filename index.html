@@ -321,7 +321,7 @@
               
                 
                 <a class="post-title-link" href="/2026/10/19/memray-ucx-uprobe-investigation/" itemprop="url">
-                  Memray attach 故障分析：uprobe 撤销与 UCX 内联 hook 的冲突
+                  uprobe 撤销与 UCX 内联 hook 的冲突
                 </a>
               
             
@@ -373,8 +373,9 @@
 
       
         
-          <p><code>memray attach</code> 连接到一个运行中的 Python 进程时，在创建辅助线程的过程中触发了 <code>SIGSEGV</code>。调用栈最终落在 libc 的 <code>mmap</code> 入口：首字节是 libc 文件中的原始内容，紧接着的四字节却能解出一条指向 UCX 的跳转位移。</p>
-<p>独立映射实验复现了这段字节变化：实际使用的 memleak 安装 uprobe 时，把入口首字节从 <code>E9</code> 改成 <code>CC</code>，退出时又恢复成 <code>F3</code>，最终留下的 16 字节与故障进程完全一致。本文围绕这段字节的来源，串起故障指令、UCX hook、内核恢复路径与对照实验。<strong>字节损坏机制已经复现，但原进程的历史写入过程没有被直接记录。</strong></p>
+          <p>排查一个 Python 推理环境的内存增长时，<code>memray attach</code> 在创建辅助线程时触发了 <code>SIGSEGV</code>。故障点不在 Python 代码里，而在 libc 的 <code>mmap</code> 入口。</p>
+<p>这个入口已经损坏：它既不是 libc 的原始指令，也不是 UCX 安装的完整跳转，而是两者拼成的一条错误指令。</p>
+<p><strong>本文只追一个问题：这条混合指令是怎么留下来的？</strong> 调查的关键，是区分 uprobe 要恢复的“文件原始内容”，与 UCX 已经改写过的“进程当前内容”。</p>
           <!--noindex-->
           <div class="post-button text-center">
             <a class="btn" href="/2026/10/19/memray-ucx-uprobe-investigation/#more" rel="contents">
@@ -498,7 +499,7 @@
 
       
         
-          <p>这组实验在 GPU 和 PPU 上检查 RDMA Write 之后的 GPU visibility，并对比一个 flush workaround 的效果。在已完成的测试中，启用和关闭 workaround 都没有复现不一致。</p>
+          <p>这组实验在 GPU 和 PPU 上检查 RDMA Write 之后的 GPU visibility，并对比一个 flush workaround 的效果。在已完成的测试中，启用和关闭 workaround 都没有复现不一致。因此，讨论的重点是：这些 PASS 说明了什么，又有哪些条件尚未覆盖。</p>
           <!--noindex-->
           <div class="post-button text-center">
             <a class="btn" href="/2026/10/14/rdma-visibility/#more" rel="contents">
