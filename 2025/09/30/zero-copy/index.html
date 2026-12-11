@@ -99,10 +99,12 @@
 <meta property="og:site_name" content="Calvin&#39;s Marbles">
 <meta property="og:description" content="介绍 Linux 中的零拷贝技术。从 Fuse 学习 中独立出来。">
 <meta property="og:locale" content="zh-Hans">
-<meta property="og:updated_time" content="2026-09-20T13:31:58.298Z">
+<meta property="og:image" content="http://www.calvinneo.com/img/zero-copy/host-memory-pcie.svg">
+<meta property="og:updated_time" content="2026-12-08T14:08:39.378Z">
 <meta name="twitter:card" content="summary">
 <meta name="twitter:title" content="Zero-Copy 技术">
 <meta name="twitter:description" content="介绍 Linux 中的零拷贝技术。从 Fuse 学习 中独立出来。">
+<meta name="twitter:image" content="http://www.calvinneo.com/img/zero-copy/host-memory-pcie.svg">
 
 
 
@@ -380,7 +382,19 @@
         <p>介绍 Linux 中的零拷贝技术。从 <a href="/2025/03/09/learn-fuse/">Fuse 学习</a> 中独立出来。</p>
 <a id="more"></a>
 
-<h1 id="read、write-接口"><a href="#read、write-接口" class="headerlink" title="read、write 接口"></a>read、write 接口</h1><p>从普通文件 read，涉及两次复制：</p>
+<h1 id="概念"><a href="#概念" class="headerlink" title="概念"></a>概念</h1><p><img src="/img/zero-copy/host-memory-pcie.svg" alt="CPU / SoC、DRAM 与 PCIe 设备的连接示意图"></p>
+<ul>
+<li>PCIe 不是连接 Host DRAM 的 DDR 总线，不能直接向 DRAM 发读写命令。设备请求需要经过 RC、主机互连等，最终由内存控制器访问 DRAM。</li>
+<li>访问内存不一定是 DMA<ul>
+<li>CPU 普通读写主机内存：内存控制器</li>
+<li>CPU 读写网卡寄存器或设备映射内存：MMIO 访问</li>
+<li>PCIe 设备主动读写主机内存，如网卡读写 Host DRAM：DMA 访问</li>
+</ul>
+</li>
+</ul>
+<h1 id="Linux-内核中的零拷贝"><a href="#Linux-内核中的零拷贝" class="headerlink" title="Linux 内核中的零拷贝"></a>Linux 内核中的零拷贝</h1><h2 id="read、write-接口"><a href="#read、write-接口" class="headerlink" title="read、write 接口"></a>read、write 接口</h2><figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br></pre></td><td class="code"><pre><span class="line">文件 ──read(file_fd)──→ 用户缓冲区 ──write(socket_fd)──→ 网络</span><br><span class="line">       存储侧读取                     网络侧发送</span><br></pre></td></tr></table></figure>
+
+<p>从普通文件 read，涉及两次复制：</p>
 <ul>
 <li>从磁盘通过 DMA 读到内核的 page cache<br>  这里的 page cache 机制也是一种 kernel buffer，但专门提供给磁盘文件的。</li>
 <li>从内核的 page cache 复制到 user buffer</li>
@@ -393,20 +407,22 @@
 <p>注意，在使用 DMA 之前，磁盘读出来的数据会放到一个寄存器里面，然后通过中断通知 CPU 把数据写到临时的内存中攒批，最后写到 page cache 中。但是该方式性能太差，早已经淘汰了。</p>
 <p>读数据过程：</p>
 <ul>
-<li>调用 read() 函数陷入内核，第一次 context switch</li>
+<li>调用 read() 函数陷入内核，第一次内核态-用户态切换</li>
 <li>DMA 控制器将数据从磁盘拷贝到 kernel buffer，这是第一次 DMA 拷贝</li>
 <li>CPU 将数据从 kernel buffer 复制到 user buffer，这是第一次 CPU 拷贝</li>
-<li>CPU 完成拷贝之后，read() 函数返回到用户态，第二次 context switch</li>
+<li>CPU 完成拷贝之后，read() 函数返回到用户态，第二次内核态-用户态切换</li>
 </ul>
 <p>写过程类似。</p>
-<h1 id="mmap"><a href="#mmap" class="headerlink" title="mmap"></a>mmap</h1><p>通过 kernel 和 user space 的页表同时指向同一批物理页，实现把 kernel space 的页映射到 user space，所以可以避免从 kernel space 到 user space 的一次复制。</p>
-<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">传统 read:</span><br><span class="line">设备/内核缓冲区 copy_to_user() 用户缓冲区一次数据复制</span><br><span class="line"></span><br><span class="line">mmap:</span><br><span class="line">             ------&gt; kernel虚拟地址</span><br><span class="line">同一批物理页</span><br><span class="line">             ------&gt; user space 虚拟地址</span><br></pre></td></tr></table></figure>
+<h2 id="mmap"><a href="#mmap" class="headerlink" title="mmap"></a>mmap</h2><p>通过 kernel 和 user space 的页表同时指向同一批物理页，实现把 kernel space 的页映射到 user space，所以可以避免从 kernel space 到 user space 的一次复制。</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br></pre></td><td class="code"><pre><span class="line">传统 read:</span><br><span class="line">设备/内核缓冲区 copy_to_user() 用户缓冲区一次数据复制</span><br><span class="line"></span><br><span class="line">mmap:</span><br><span class="line">             ------&gt; kernel 虚拟地址</span><br><span class="line">同一批物理页</span><br><span class="line">             ------&gt; user space 虚拟地址</span><br></pre></td></tr></table></figure>
 
 <p>关于 mmap 可以见 <a href="/2025/01/03/memory-context-knowledge/">内存领域知识</a>。</p>
-<h1 id="sendfile"><a href="#sendfile" class="headerlink" title="sendfile"></a>sendfile</h1><h2 id="原始-sendfile"><a href="#原始-sendfile" class="headerlink" title="原始 sendfile"></a>原始 sendfile</h2><p>sendfile 将数据从磁盘读到内核的 page cache，然后将 page cache 复制到 socket 的 buffer 中。</p>
+<h2 id="sendfile"><a href="#sendfile" class="headerlink" title="sendfile"></a>sendfile</h2><h3 id="原始-sendfile"><a href="#原始-sendfile" class="headerlink" title="原始 sendfile"></a>原始 sendfile</h3><p>sendfile 将数据从磁盘读到内核的 page cache，然后将 page cache 复制到 socket 的 buffer 中。</p>
 <p>它的好处是减少了 syscall 的次数。将 read + write 或者 mmap + write 打包了。<br>但是，仍然需要 2 次 DMA 拷贝和 1 次 CPU 拷贝。</p>
-<h2 id="sendfile-DMA-优化"><a href="#sendfile-DMA-优化" class="headerlink" title="sendfile + DMA 优化"></a>sendfile + DMA 优化</h2><p>将从 page cache 到 socket buffer 的那一次 CPU 拷贝去掉了。DMA 可以直接从 page cache 拷贝数据到网卡里面。</p>
-<h1 id="splice"><a href="#splice" class="headerlink" title="splice"></a>splice</h1><p>限制是 fd_in 和 fd_out 中，至少有一个是 pipe：</p>
+<h3 id="sendfile-DMA"><a href="#sendfile-DMA" class="headerlink" title="sendfile + DMA"></a>sendfile + DMA</h3><p>将从 page cache 到 socket buffer 的那一次 CPU 拷贝去掉了。DMA 可以直接从 page cache 拷贝数据到网卡里面。可以理解为网卡通过 DMA 去读 page cache 了。</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br><span class="line">12</span><br></pre></td><td class="code"><pre><span class="line">┌─────────────┐</span><br><span class="line">│ 网卡         │</span><br><span class="line">│  └ DMA 引擎  │</span><br><span class="line">└──────┬──────┘</span><br><span class="line">       ↕ PCIe</span><br><span class="line">   Root Complex</span><br><span class="line">       ↕</span><br><span class="line">   CPU 内部互连</span><br><span class="line">       ↕</span><br><span class="line">    内存控制器</span><br><span class="line">       ↕</span><br><span class="line">      DRAM</span><br></pre></td></tr></table></figure>
+
+<h2 id="splice"><a href="#splice" class="headerlink" title="splice"></a>splice</h2><p>限制是 fd_in 和 fd_out 中，至少有一个是 pipe：</p>
 <ul>
 <li>如果 fd_in 是 pipe，那么 off_in 必须是 NULL</li>
 <li>如果 fd_in 不是 pipe，且 off_in 是 NULL，那么 bytes are read from fd_in starting from the file offset, and the file offset is adjusted appropriately.</li>
@@ -414,7 +430,7 @@
 </ul>
 <p>这里解释一下什么是 linux 中的管道：</p>
 <ul>
-<li>匿名管道（anonymous pipe）<br>  由父进程创建，用在具有亲缘关系的进程之间通信。<br>  通过 pipe() 系统调用创建，返回一对文件描述符：一个用于写，一个用于读。<br>  只存在于内存中，它不是一个磁盘上的文件，不能用 ls 查看，也没有 inode 号。</li>
+<li>匿名管道（anonymous pipe）<br>  由父进程创建，用在具有亲缘关系的进程之间通信。<br>  通过 pipe() 系统调用创建，返回一对文件描述符：一个用于写，一个用于读。<br>  只存在于内存中，它不是一个磁盘上的文件，不能用 ls 查看，有 inode 号，但是没有路径名。</li>
 <li>命名管道（named pipe，也叫 FIFO）<br>  具有名字的管道，可以存在于文件系统中，有路径。文件类型是 p，代表 pipe。<br>  通过 mkfifo 命令或者 mkfifo() 系统调用创建。<br>  可以实现非亲缘进程之间的通信。</li>
 </ul>
 <p>所有的匿名管道都支持 splice，通常借助匿名管道来实现 zero copy。此时，pipefd 就起到了中转管道的作用，它连接了两个彼此之间不支持零拷贝的 fd。我觉得是一个比较有意思的设计，通过匿名管道的中介，减少了不同 fd 之间实现相互 zero copy 的复杂度。</p>
@@ -430,7 +446,7 @@
 <li>SPLICE_F_MORE<br>  More data will be coming in a subsequent splice. This is a helpful hint when the fd_out refers to a socket (see also<br>  the description of MSG_MORE in send(2), and the description of TCP_CORK in tcp(7)).</li>
 <li>SPLICE_F_GIFT<br>  Unused for splice(); see vmsplice(2).</li>
 </ul>
-<h1 id="vmsplice"><a href="#vmsplice" class="headerlink" title="vmsplice"></a>vmsplice</h1><p>splice 主要是服务内核空间中的数据传输，原因是指定的都是 fd 或者 pipe，并不包含用户空间中内存的信息。<br>而 vmsplice 主要服务用户空间和管道之间的数据读写，它们都能实现零拷贝。</p>
+<h2 id="vmsplice"><a href="#vmsplice" class="headerlink" title="vmsplice"></a>vmsplice</h2><p>splice 主要是服务内核空间中的数据传输，原因是指定的都是 fd 或者 pipe，并不包含用户空间中内存的信息。<br>而 vmsplice 主要服务用户空间和管道之间的数据读写，它们都能实现零拷贝。</p>
 <figure class="highlight c"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br></pre></td><td class="code"><pre><span class="line"><span class="meta">#<span class="meta-keyword">define</span> _GNU_SOURCE         <span class="comment">/* See feature_test_macros(7) */</span></span></span><br><span class="line"><span class="meta">#<span class="meta-keyword">include</span> <span class="meta-string">&lt;fcntl.h&gt;</span></span></span><br><span class="line"></span><br><span class="line"><span class="keyword">ssize_t</span> vmsplice(<span class="keyword">int</span> fd, <span class="keyword">const</span> struct iovec *iov,</span><br><span class="line">                <span class="keyword">size_t</span> nr_segs, <span class="keyword">unsigned</span> <span class="keyword">int</span> flags);</span><br></pre></td></tr></table></figure>
 
 <p><code>iov</code> 是一个长度为 <code>nr_segs</code> 的数组，表示用户内存中的多段可能不连续的 buffer。</p>
@@ -450,7 +466,11 @@
 <p>  如果不满足，则退化到 copy 的行为。</p>
 </li>
 </ul>
-<h1 id="Reference"><a href="#Reference" class="headerlink" title="Reference"></a>Reference</h1><ul>
+<h2 id="网络侧"><a href="#网络侧" class="headerlink" title="网络侧"></a>网络侧</h2><h3 id="io-uring-的-SEND-ZC"><a href="#io-uring-的-SEND-ZC" class="headerlink" title="io_uring 的 SEND_ZC"></a>io_uring 的 SEND_ZC</h3><h3 id="MSG-ZEROCOPY"><a href="#MSG-ZEROCOPY" class="headerlink" title="MSG_ZEROCOPY"></a>MSG_ZEROCOPY</h3><h2 id="存储侧"><a href="#存储侧" class="headerlink" title="存储侧"></a>存储侧</h2><h3 id="O-DIRECT"><a href="#O-DIRECT" class="headerlink" title="O_DIRECT"></a>O_DIRECT</h3><p>O_DIRECT 主要是绕过主机 page cache，不等于持久化。</p>
+<figure class="highlight plain"><table><tr><td class="gutter"><pre><span class="line">1</span><br><span class="line">2</span><br><span class="line">3</span><br><span class="line">4</span><br><span class="line">5</span><br><span class="line">6</span><br><span class="line">7</span><br><span class="line">8</span><br><span class="line">9</span><br><span class="line">10</span><br><span class="line">11</span><br></pre></td><td class="code"><pre><span class="line">以 O_DIRECT 打开文件</span><br><span class="line">    ↓</span><br><span class="line">执行写入</span><br><span class="line">    ↓</span><br><span class="line">等待相关写入完成</span><br><span class="line">    ↓</span><br><span class="line">调用 fdatasync 或 fsync</span><br><span class="line">    ↓</span><br><span class="line">检查成功返回</span><br><span class="line">    ↓</span><br><span class="line">认为这批数据已经持久化</span><br></pre></td></tr></table></figure>
+
+<p>除此之外，也可以使用 <code>O_DSYNC</code> 或者 <code>O_SYNC</code>。</p>
+<h1 id="一些其他框架中的零拷贝"><a href="#一些其他框架中的零拷贝" class="headerlink" title="一些其他框架中的零拷贝"></a>一些其他框架中的零拷贝</h1><h2 id="SPDK"><a href="#SPDK" class="headerlink" title="SPDK"></a>SPDK</h2><h2 id="RDMA"><a href="#RDMA" class="headerlink" title="RDMA"></a>RDMA</h2><h1 id="Reference"><a href="#Reference" class="headerlink" title="Reference"></a>Reference</h1><ul>
 <li><a href="https://man7.org/linux/man-pages/man2/splice.2.html" target="_blank" rel="noopener">https://man7.org/linux/man-pages/man2/splice.2.html</a></li>
 <li><a href="https://man7.org/linux/man-pages/man2/pipe.2.html" target="_blank" rel="noopener">https://man7.org/linux/man-pages/man2/pipe.2.html</a></li>
 </ul>
@@ -610,7 +630,7 @@
           
             <div class="site-state-item site-state-posts">
               <a href="/archives">
-                <span class="site-state-item-count">282</span>
+                <span class="site-state-item-count">283</span>
                 <span class="site-state-item-name">日志</span>
               </a>
             </div>
@@ -623,7 +643,7 @@
             
             <div class="site-state-item site-state-tags">
               <a href="/tags/index.html">
-                <span class="site-state-item-count">154</span>
+                <span class="site-state-item-count">156</span>
                 <span class="site-state-item-name">标签</span>
               </a>
             </div>
@@ -716,7 +736,7 @@
             
 
             
-              <div class="post-toc-content"><ol class="nav"><li class="nav-item nav-level-1"><a class="nav-link" href="#read、write-接口"><span class="nav-number">1.</span> <span class="nav-text">read、write 接口</span></a></li><li class="nav-item nav-level-1"><a class="nav-link" href="#mmap"><span class="nav-number">2.</span> <span class="nav-text">mmap</span></a></li><li class="nav-item nav-level-1"><a class="nav-link" href="#sendfile"><span class="nav-number">3.</span> <span class="nav-text">sendfile</span></a><ol class="nav-child"><li class="nav-item nav-level-2"><a class="nav-link" href="#原始-sendfile"><span class="nav-number">3.1.</span> <span class="nav-text">原始 sendfile</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#sendfile-DMA-优化"><span class="nav-number">3.2.</span> <span class="nav-text">sendfile + DMA 优化</span></a></li></ol></li><li class="nav-item nav-level-1"><a class="nav-link" href="#splice"><span class="nav-number">4.</span> <span class="nav-text">splice</span></a></li><li class="nav-item nav-level-1"><a class="nav-link" href="#vmsplice"><span class="nav-number">5.</span> <span class="nav-text">vmsplice</span></a></li><li class="nav-item nav-level-1"><a class="nav-link" href="#Reference"><span class="nav-number">6.</span> <span class="nav-text">Reference</span></a></li></ol></div>
+              <div class="post-toc-content"><ol class="nav"><li class="nav-item nav-level-1"><a class="nav-link" href="#概念"><span class="nav-number">1.</span> <span class="nav-text">概念</span></a></li><li class="nav-item nav-level-1"><a class="nav-link" href="#Linux-内核中的零拷贝"><span class="nav-number">2.</span> <span class="nav-text">Linux 内核中的零拷贝</span></a><ol class="nav-child"><li class="nav-item nav-level-2"><a class="nav-link" href="#read、write-接口"><span class="nav-number">2.1.</span> <span class="nav-text">read、write 接口</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#mmap"><span class="nav-number">2.2.</span> <span class="nav-text">mmap</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#sendfile"><span class="nav-number">2.3.</span> <span class="nav-text">sendfile</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#原始-sendfile"><span class="nav-number">2.3.1.</span> <span class="nav-text">原始 sendfile</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#sendfile-DMA"><span class="nav-number">2.3.2.</span> <span class="nav-text">sendfile + DMA</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#splice"><span class="nav-number">2.4.</span> <span class="nav-text">splice</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#vmsplice"><span class="nav-number">2.5.</span> <span class="nav-text">vmsplice</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#网络侧"><span class="nav-number">2.6.</span> <span class="nav-text">网络侧</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#io-uring-的-SEND-ZC"><span class="nav-number">2.6.1.</span> <span class="nav-text">io_uring 的 SEND_ZC</span></a></li><li class="nav-item nav-level-3"><a class="nav-link" href="#MSG-ZEROCOPY"><span class="nav-number">2.6.2.</span> <span class="nav-text">MSG_ZEROCOPY</span></a></li></ol></li><li class="nav-item nav-level-2"><a class="nav-link" href="#存储侧"><span class="nav-number">2.7.</span> <span class="nav-text">存储侧</span></a><ol class="nav-child"><li class="nav-item nav-level-3"><a class="nav-link" href="#O-DIRECT"><span class="nav-number">2.7.1.</span> <span class="nav-text">O_DIRECT</span></a></li></ol></li></ol></li><li class="nav-item nav-level-1"><a class="nav-link" href="#一些其他框架中的零拷贝"><span class="nav-number">3.</span> <span class="nav-text">一些其他框架中的零拷贝</span></a><ol class="nav-child"><li class="nav-item nav-level-2"><a class="nav-link" href="#SPDK"><span class="nav-number">3.1.</span> <span class="nav-text">SPDK</span></a></li><li class="nav-item nav-level-2"><a class="nav-link" href="#RDMA"><span class="nav-number">3.2.</span> <span class="nav-text">RDMA</span></a></li></ol></li><li class="nav-item nav-level-1"><a class="nav-link" href="#Reference"><span class="nav-number">4.</span> <span class="nav-text">Reference</span></a></li></ol></div>
             
 
           </div>
